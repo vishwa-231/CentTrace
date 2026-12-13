@@ -1,6 +1,7 @@
 'use strict';
 
 const catalyst = require('zcatalyst-sdk-node');
+const { aalamConfiguration, analyseRestrictionBug } = require('./aalam-analysis');
 
 const readBody = req => new Promise((resolve, reject) => {
   let raw = '';
@@ -32,7 +33,7 @@ const bugColumns = [
 
 const longPendingColumns = [
   'ROWID', 'failure_id', 'feature_name', 'breakage', 'bug_link', 'bug_title', 'owner_name', 'CREATEDTIME'
-].join(', ');
+];
 
 const longPendingLogColumns = [
   'ROWID', 'failure_id', 'finding', 'owner_name', 'bug_link', 'CREATEDTIME'
@@ -44,6 +45,8 @@ const sessionColumns = [
   'ROWID', 'bug_id', 'started_at', 'ended_at', 'elapsed_seconds',
   'session_status', 'started_by_zuid', 'started_by_name', 'CREATEDTIME'
 ].join(', ');
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const catalystDateTime = value => {
   const date = new Date(value);
@@ -88,6 +91,8 @@ const restrictionCustomViewId = '1034369000840611390';
 const restrictionCustomViewUrl = `https://crm.zoho.in/crm/crmlaunchpad/tab/CustomModule2/custom-view/${restrictionCustomViewId}/list`;
 const uncategorized = 'Uncategorized';
 const userEmail = user => String(user?.email_id || user?.email || '').trim().toLowerCase();
+// The CRM sync reconnect and CRM tracking debug tools are maintainer-only.
+const crmToolsOwnerEmail = 'vishwa.sr@zohocorp.com';
 const normalizedCrmKey = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const crmField = (record, ...names) => {
   for (const name of names) {
@@ -133,6 +138,43 @@ const crmMilestoneAndRelease = record => {
 };
 const normalizedCategoryValue = value => crmValueText(value).toLowerCase().replace(/[^a-z0-9]/g, '');
 const predictionReporters = new Set(['gokulrajr', 'vikasha', 'balakrishnank']);
+// Subject markers that decide a bug's centTrace category on their own,
+// whatever CRM transition completes the bug. They are matched against the
+// title centTrace recorded when debugging started as well as the current CRM
+// subject, because an AD can rename the CRM subject mid-debug (e.g. convert a
+// NEW CASE breakage into a product bug) without changing what was debugged.
+const newCaseSubjectPattern = /new[ _-]*case/i;
+const missedRowsSubjectPattern = /missed[ _-]*rows/i;
+const zeroRowsSubjectPattern = /zero[ _-]*rows/i;
+const subjectCategoryPatterns = [newCaseSubjectPattern, missedRowsSubjectPattern, zeroRowsSubjectPattern];
+// Same NEW CASE / MissedRows / ZeroRows override the CRM webhook always
+// applies (see the category derivation above), but for when an AD manually
+// completes or re-classifies a bug from the tracker UI instead of CRM
+// auto-closing it. Without this, a bug whose title still carries one of
+// these markers could be saved under an unrelated manually-picked category
+// (observed: a "NEW CASE BREAKAGE" bug saved as PI_Filed_via_Prediction),
+// which the automated path would never have allowed. Checked in the same
+// NEW CASE, then MissedRows, then ZeroRows priority order as the webhook.
+const forcedCategoryForTitle = title => {
+  const text = String(title || '');
+  if (newCaseSubjectPattern.test(text)) return 'NEW_CASE Bug';
+  if (missedRowsSubjectPattern.test(text)) return 'MissedRows';
+  if (zeroRowsSubjectPattern.test(text)) return 'ZeroRows';
+  return '';
+};
+// Every Automation_Bug_Status/Status outcome that counts as a terminal CRM
+// closure, regardless of which specific category it maps to below. "Duplicate
+// Issue" was missing here (observed on TB509_RB_3_MissedRows: its latest
+// Bug_Tracking row closed with "Duplicate Issue", so `closed` evaluated false
+// and the MissedRows-subject override below never fired, leaving the bug
+// stuck INVESTIGATING instead of auto-closing as MissedRows).
+const closedAutomationOutcomes = new Set([
+  'closed', 'fixed', 'resolved', 'notreproducibleai', 'notreproai', 'notreproduciblepi', 'notrepropi',
+  'accountspecificissue', 'accountspecific', 'dependencyservice', 'aalamissue', 'aalamsissue',
+  'duplicateissue', 'duplicate', 'duplicatebug'
+]);
+const isClosedAutomationOutcome = outcome => closedAutomationOutcomes.has(outcome) || outcome.startsWith('closed');
+const productIssueOutcomes = new Set(['productissue', 'productbug', 'mapexistingproductbug']);
 // Master switch for automatic bug closing. The CRM webhook is the only automatic
 // completion path. While false, a CRM edit notification closes the tracked
 // centTrace bug (CRM closure, Product Issue, layout change, or owner transfer).
@@ -150,29 +192,72 @@ const notificationChangedFields = (body, recordId) => {
     .flatMap(([, names]) => Array.isArray(names) ? names : []);
   return new Set(fields.map(normalizedCrmKey));
 };
+const automationStatusFields = ['Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'];
+const automationStatusKeys = new Set(automationStatusFields.map(normalizedCrmKey));
+const crmStatusSettleMs = 16000;
+const crmStatusPropagationMs = 20000;
+const crmStatusFreshnessMs = 60 * 60 * 1000;
 const automationTrackingRows = (record, recordId) => [
-  ...Object.values(record || {}),
-  ...Object.values(record?.subforms || {})
+  ...Object.entries(record || {}),
+  ...Object.entries(record?.subforms || {})
 ]
-  .filter(Array.isArray)
-  .flat()
-  .filter(row => row && typeof row === 'object' && crmField(
-    row,
-    'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
-  ))
-  // CRM can bundle tracking rows for other, previously-merged bug records under
-  // the same subform payload. Keep only rows that belong to this exact record,
-  // so an older bug's transition/date never gets mistaken for this one's.
+  .filter(([, value]) => Array.isArray(value))
+  .flatMap(([key, rows]) => rows.filter(row => row && typeof row === 'object' && (
+    normalizedCrmKey(key) === 'bugtracking'
+    || Object.keys(row).some(field => automationStatusKeys.has(normalizedCrmKey(field)))
+  )))
+  // A unified bug's payload can also contain rows from a different CRM record.
   .filter(row => {
     const parentId = crmField(row, 'Parent_Id', 'ParentId');
     const parentIdText = typeof parentId === 'object' ? String(parentId?.id || '') : String(parentId || '');
     return !parentIdText || !recordId || parentIdText === String(recordId);
   });
-const fetchCrmBugRecord = async (connection, recordId) => {
+const trackingRowModifiedTime = row => crmField(row, 'ModifiedTime', 'Modified_Time');
+const trackingRowTime = row => Date.parse(crmValueText(trackingRowModifiedTime(row))) || 0;
+const trackingRowId = row => {
+  const id = String(row?.id ?? '');
+  return /^\d+$/.test(id) ? BigInt(id) : null;
+};
+const latestAutomationTrackingRow = trackingRows => {
+  const ordered = trackingRows.slice().sort((rowA, rowB) => {
+    const timeDifference = trackingRowTime(rowB) - trackingRowTime(rowA);
+    if (timeDifference) return timeDifference;
+    const idA = trackingRowId(rowA) ?? 0n;
+    const idB = trackingRowId(rowB) ?? 0n;
+    return idB > idA ? 1 : idB < idA ? -1 : 0;
+  });
+  const latest = ordered[0];
+  if (!latest) return null;
+  const latestTime = trackingRowTime(latest);
+  const latestId = trackingRowId(latest);
+  const latestStatus = normalizedCategoryValue(crmField(latest, ...automationStatusFields));
+  const ambiguous = ordered.some(row => row !== latest && trackingRowTime(row) === latestTime
+    && (latestId === null || trackingRowId(row) === null || trackingRowId(row) === latestId)
+    && normalizedCategoryValue(crmField(row, ...automationStatusFields)) !== latestStatus);
+  return ambiguous ? null : latest;
+};
+const currentCrmAutomationStatus = (record, trackingRows, editTime, changedFields) => {
+  const statusChanged = [...changedFields].some(field => automationStatusKeys.has(field)
+    || field === 'bugtracking' || field === 'status' || field === 'bugstatus');
+  // Prefer the subform whenever it has rows. The top-level status can lag and
+  // a fresh parent Modified_Time does not make a historical tracking row fresh.
+  const source = trackingRows.length
+    ? latestAutomationTrackingRow(trackingRows)
+    : statusChanged ? record : null;
+  const modifiedTime = trackingRowTime(source);
+  if (!modifiedTime || modifiedTime < editTime - crmStatusFreshnessMs || modifiedTime > editTime + crmStatusPropagationMs) {
+    return { source: null, status: '', statusChanged };
+  }
+  const status = normalizedCategoryValue(crmField(source, ...automationStatusFields))
+    || (source === record ? normalizedCategoryValue(crmField(record, 'Status', 'Bug_Status', 'BugStatus')) : '');
+  return { source, status, statusChanged };
+};
+const fetchCrmBugRecord = async (connection, recordId, signal) => {
   let lastError = { status: 502, message: 'Unable to retrieve the CRM bug record.' };
   for (const apiBase of [crmApiBase, crmLegacyApiBase]) {
     const crmResponse = await fetch(`${apiBase}/Bugs/${recordId}`, {
-      headers: { ...connection.headers, Accept: 'application/json' }
+      headers: { ...connection.headers, Accept: 'application/json' },
+      signal
     });
     const crmBody = crmResponse.status === 204 ? {} : await crmResponse.json().catch(() => ({}));
     const record = crmBody.data?.[0];
@@ -188,6 +273,28 @@ const fetchCrmBugRecord = async (connection, recordId) => {
   const error = new Error(lastError.message);
   error.status = lastError.status;
   throw error;
+};
+
+const findCrmUserByEmail = async (app, email, signal) => {
+  if (!email) return undefined;
+  const crmUsers = [];
+  try {
+    const usersConnection = await app.connections().getConnectionCredentials(crmUsersConnectionLinkName);
+    for (let page = 1; page <= 10; page += 1) {
+      const usersResponse = await fetch(`${crmApiBase}/users?type=AllUsers&page=${page}&per_page=200`, {
+        headers: { ...usersConnection.headers, Accept: 'application/json' },
+        signal
+      });
+      const usersBody = await usersResponse.json().catch(() => ({}));
+      if (!usersResponse.ok) throw Error(usersBody.message || 'Unable to retrieve CRM users.');
+      crmUsers.push(...(usersBody.users || []));
+      if (!usersBody.info?.more_records) break;
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    console.warn('Unable to match the signed-in user through the CRM user directory:', error.message);
+  }
+  return crmUsers.find(user => userEmail(user) === email);
 };
 
 // Zoho CRM's "watch" subscription silently expires after a few days of its
@@ -237,6 +344,7 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
     return { status: 401, body: { error: 'The CRM notification token is invalid.' } };
   }
 
+  const editTime = Number(body.server_time) || Date.now();
   // Every genuine webhook delivery proves the subscription is still alive -
   // use it to push the channel's expiry further out so it never silently
   // lapses again. Best-effort: a renewal hiccup must never block processing
@@ -255,64 +363,91 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
   const bugTable = dataApp.datastore().table('Bugs');
   const sessionTable = dataApp.datastore().table('DebugSessions');
   const changesetTable = dataApp.datastore().table('AutomationChangesets');
-  const stored = await dataApp.zcql().executeZCQLQuery(
-    `SELECT ${bugColumns} FROM Bugs WHERE status = 'INVESTIGATING' AND is_archived = false LIMIT 200`
-  );
-  const activeByCrmId = new Map();
-  for (const value of stored) {
-    const bug = value.Bugs || value;
-    const crmId = crmRecordIdFromLink(bug.bug_link);
-    if (notificationIds.includes(crmId)) activeByCrmId.set(crmId, [...(activeByCrmId.get(crmId) || []), bug]);
+  const readTrackedBugs = async () => {
+    const [stored, closedForReclassification] = await Promise.all([
+      dataApp.zcql().executeZCQLQuery(
+        `SELECT ${bugColumns} FROM Bugs WHERE status = 'INVESTIGATING' AND is_archived = false LIMIT 200`
+      ),
+      dataApp.zcql().executeZCQLQuery(
+        `SELECT ${bugColumns} FROM Bugs WHERE status = 'FIXED' AND category = 'ChangedToAnotherAD' AND is_archived = false LIMIT 200`
+      )
+    ]);
+    const groupByNotifiedId = rows => {
+      const grouped = new Map();
+      for (const value of rows) {
+        const bug = value.Bugs || value;
+        const crmId = crmRecordIdFromLink(bug.bug_link);
+        if (notificationIds.includes(crmId)) grouped.set(crmId, [...(grouped.get(crmId) || []), bug]);
+      }
+      return grouped;
+    };
+    return {
+      activeByCrmId: groupByNotifiedId(stored),
+      closedByCrmId: groupByNotifiedId(closedForReclassification)
+    };
+  };
+  const initial = await readTrackedBugs();
+  if (!initial.activeByCrmId.size && !initial.closedByCrmId.size) {
+    return { status: 200, body: { processed: 0, completed: 0 } };
   }
-  if (!activeByCrmId.size) return { status: 200, body: { processed: 0, completed: 0 } };
 
+  // CRM can send the webhook before Bug Tracking exposes the saved status.
+  // Wait once per notification, then re-read centTrace in case someone
+  // finished the timer manually while the CRM edit was settling.
+  await sleep(crmStatusSettleMs);
+  const { activeByCrmId, closedByCrmId } = await readTrackedBugs();
+  if (!activeByCrmId.size && !closedByCrmId.size) {
+    return { status: 200, body: { processed: 0, completed: 0 } };
+  }
   const connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
   let completed = 0;
   let updated = 0;
   const results = [];
-  for (const [recordId, trackedBugs] of activeByCrmId) {
+  // Preserve the handoff correction for later Product Issue edits, subject
+  // to the same tracking freshness rule as a first completion.
+  for (const [recordId, closedBugs] of closedByCrmId) {
+    if (activeByCrmId.has(recordId) || !initial.closedByCrmId.has(recordId)) continue;
     const record = await fetchCrmBugRecord(connection, recordId);
+    const trackingRows = automationTrackingRows(record, recordId);
+    const { source: latestTrackingRow, status: automationStatus } = currentCrmAutomationStatus(
+      record, trackingRows, editTime, notificationChangedFields(body, recordId)
+    );
+    if (!productIssueOutcomes.has(automationStatus)) continue;
+    const reporterValue = crmField(
+      latestTrackingRow,
+      'Automation_Bug_Reporter', 'AutomationBugReporter', 'Automation_Reporter', 'AutomationReporter'
+    ) || crmField(record, 'Automation_Bug_Reporter', 'AutomationBugReporter', 'Automation_Reporter', 'AutomationReporter');
+    const reporterName = crmValueText(reporterValue);
+    const reporterId = typeof reporterValue === 'object' ? String(reporterValue.id || '') : '';
+    const reporterUsesPrediction = predictionReporters.has(normalizedCategoryValue(reporterName));
+    const category = reporterUsesPrediction ? 'PI_Filed_via_Prediction' : 'PI_FiledBy_RT';
+    for (const bug of closedBugs) {
+      await bugTable.updateRow({
+        ROWID: bug.ROWID,
+        category,
+        assigned_user_name: reporterUsesPrediction ? '' : reporterName,
+        assigned_user_zuid: reporterUsesPrediction ? '' : reporterId
+      });
+      updated += 1;
+    }
+    results.push({ record_id: recordId, category, tracked_bugs: closedBugs.length, reclassified: true });
+  }
+  if (!activeByCrmId.size) return { status: 200, body: { processed: results.length, completed, updated, results } };
+
+  for (const [recordId, trackedBugs] of activeByCrmId) {
+    if (!initial.activeByCrmId.has(recordId)) continue;
     const changedFields = notificationChangedFields(body, recordId);
+    const record = await fetchCrmBugRecord(connection, recordId);
+    const trackingRows = automationTrackingRows(record, recordId);
+    const { source: latestTrackingRow, status: automationStatus, statusChanged } = currentCrmAutomationStatus(
+      record, trackingRows, editTime, changedFields
+    );
+    const productIssueTrackingRow = productIssueOutcomes.has(automationStatus)
+      ? latestTrackingRow
+      : null;
     const subject = crmValueText(crmField(record, 'Name'));
     const feature = crmValueText(crmField(record, 'Feature_Name', 'FeatureName'));
     const failureId = crmValueText(crmField(record, 'FailureID', 'Failure_ID'));
-    const crmStatus = normalizedCategoryValue(crmField(record, 'Status', 'Bug_Status', 'BugStatus'));
-    const trackingRows = automationTrackingRows(record, recordId);
-    // CRM is supposed to mirror the latest Bug_Tracking row's own status onto
-    // the top-level Automation_Bug_Status field, but that mirror can silently
-    // fail to update (e.g. a bug marked Fixed in its tracking row stays
-    // "Open"/blank at the top level). Read the actual latest tracking row's
-    // own status directly and prefer it over the possibly-stale top-level
-    // field, so a real CRM transition is never missed.
-    // Bug_Tracking subform rows can have a Modified_Time, but CRM sometimes
-    // stamps the exact same timestamp on every row in the subform (observed:
-    // all 4 rows of a Fixed -> Reopen -> Fixed -> Open chain sharing one
-    // identical "last touched" instant, carrying zero ordering signal), not
-    // each row's own distinct edit time. When that happens, trust CRM's own
-    // row order instead: this subform returns rows NEWEST-FIRST (confirmed by
-    // comparing the derived category against the record's actual current
-    // CRM state), so the first row is the latest transition unless at least
-    // two rows carry genuinely different real timestamps to sort by.
-    const trackingRowTime = row => Date.parse(crmValueText(crmField(row, 'Modified_Time', 'Created_Time'))) || 0;
-    const trackingRowsHaveDistinctTimes = new Set(trackingRows.map(trackingRowTime).filter(time => time > 0)).size > 1;
-    const latestTrackingRow = trackingRows.length
-      ? (trackingRowsHaveDistinctTimes
-        ? [...trackingRows].sort((rowA, rowB) => trackingRowTime(rowB) - trackingRowTime(rowA))[0]
-        : trackingRows[0])
-      : null;
-    const automationStatus = normalizedCategoryValue(crmField(
-      latestTrackingRow,
-      'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
-    )) || normalizedCategoryValue(crmField(
-      record,
-      'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
-    ));
-    // "Map Existing Product Bug" is treated the same as "Product Issue": both
-    // route through the reporter-based PI_Filed_via_Prediction / PI_FiledBy_RT mapping.
-    const productIssueTrackingRow = trackingRows.find(row => ['productissue', 'mapexistingproductbug'].includes(normalizedCategoryValue(crmField(
-      row,
-      'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
-    ))));
     const layout = crmValueText(crmField(record, '$layout', 'Layout', 'Layout_Name', 'LayoutName'));
     const reporterValue = crmField(
       productIssueTrackingRow,
@@ -326,11 +461,8 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
     const ownerValue = crmField(record, 'Owner', 'Bug_Owner', 'BugOwner');
     const ownerName = crmValueText(ownerValue);
     const ownerId = typeof ownerValue === 'object' ? String(ownerValue.id || '') : '';
-    // This CRM module has no top-level Status field; the terminal outcome comes
-    // from Automation_Bug_Status (mirrors the latest Bug_Tracking row below).
-    const terminalOutcome = automationStatus || crmStatus;
-    const closed = ['closed', 'fixed', 'resolved', 'notreproducibleai', 'notreproai', 'notreproduciblepi', 'notrepropi', 'accountspecificissue', 'accountspecific', 'dependencyservice', 'aalamissue', 'aalamsissue'].includes(terminalOutcome)
-      || terminalOutcome.startsWith('closed');
+    const terminalOutcome = automationStatus;
+    const closed = isClosedAutomationOutcome(terminalOutcome);
     const layoutChanged = [...changedFields].some(field => field === 'layout' || field === 'layoutname');
     const ownerChanged = [...changedFields].some(field => field === 'owner' || field === 'bugowner');
     const isReleaseBuild = normalizedCategoryValue(layout) === 'releasebuildbugs';
@@ -338,32 +470,29 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
     const milestoneAndRelease = crmMilestoneAndRelease(record);
     // A NEW CASE BREAKAGE bug always closes as NEW_CASE Bug in centTrace, regardless
     // of the CRM transition (Fixed, Account Specific, Not Reproducible, Product
-    // Issue, layout change, or owner transfer) that completes it.
-    const isNewCaseBug = /new[ _-]*case/i.test(subject);
-    // A MissedRows bug is categorized the same way, regardless of the CRM
-    // transition that completes it.
-    const isMissedRowsBug = /missed[ _-]*rows/i.test(subject);
-    // A ZeroRows bug is categorized the same way too, regardless of the CRM
-    // transition (Fixed, Account Specific, Not Reproducible, Product Issue,
-    // layout change, or owner transfer) that completes it.
-    const isZeroRowsBug = /zero[ _-]*rows/i.test(subject);
-    // Bug_Tracking subform rows can lag slightly behind the webhook delivery:
-    // CRM may send the edit notification before the new tracking row's own
-    // Automation_Bug_Status field has finished populating, so re-fetching the
-    // record right away can still see the previous row as "latest". Use the
-    // webhook's own delivery time (the moment CRM detected the edit) instead,
-    // which is unaffected by that propagation lag.
-    const completionMillis = Number(body.server_time)
-      || Date.parse(crmValueText(crmField(record, 'Modified_Time')))
-      || Date.now();
+    // Issue, layout change, or owner transfer) that completes it. MissedRows and
+    // ZeroRows subjects work the same way, in that order of priority.
+    // The marker is also honoured from the title centTrace stored when the AD
+    // started debugging: converting a breakage into a product bug in CRM is done
+    // by rewriting the subject, which strips the marker out of the live record
+    // while the bug being debugged is still that breakage (observed on a NEW CASE
+    // bug converted to a product bug mid-debug, which closed as
+    // PI_Filed_via_Prediction instead of NEW_CASE Bug).
+    const matchesSubjectCategory = pattern => pattern.test(subject)
+      || trackedBugs.some(bug => pattern.test(String(bug.bug_title || '')));
+    const isNewCaseBug = matchesSubjectCategory(newCaseSubjectPattern);
+    const isMissedRowsBug = matchesSubjectCategory(missedRowsSubjectPattern);
+    const isZeroRowsBug = matchesSubjectCategory(zeroRowsSubjectPattern);
+    // The delay confirms the category without adding wait time to the timer.
+    const completionMillis = editTime;
 
     let category = '';
     let assignedUserName = '';
     let assignedUserZuid = '';
     let automationChangeset = '';
     let dependencyServiceName = '';
-    if (holdCrmAutoCompletion) {
-      // The bug stays INVESTIGATING; only its CRM metadata is refreshed below.
+    if (holdCrmAutoCompletion || !automationStatus || (statusChanged && !closed && !productIssueTrackingRow)) {
+      // A missing or pending status cannot close a timer through another rule.
     } else if (isNewCaseBug && (productIssueTrackingRow || closed || (layoutChanged && isReleaseBuild) || ownerChanged)) {
       category = 'NEW_CASE Bug';
     } else if (isMissedRowsBug && (productIssueTrackingRow || closed || (layoutChanged && isReleaseBuild) || ownerChanged)) {
@@ -377,8 +506,26 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
         assignedUserZuid = reporterId;
       }
     } else if (closed) {
-      if (['notreproducibleai', 'notreproai'].includes(terminalOutcome)) category = 'NotReproducibleAI';
-      else if (['notreproduciblepi', 'notrepropi'].includes(terminalOutcome)) category = 'NotReproduciblePI';
+      if (['notreproducibleai', 'notreproai'].includes(terminalOutcome)) {
+        // A "Not Reproducible AI" outcome that also carries an owner change in
+        // this same CRM edit is a handoff to a new AD, not a true closure: the
+        // bug keeps going, just with a different owner, so it must categorize
+        // as ChangedToAnotherAD (same as any other open owner transfer) rather
+        // than NotReproducibleAI.
+        if (ownerChanged) {
+          category = 'ChangedToAnotherAD';
+          assignedUserName = ownerName;
+          assignedUserZuid = ownerId;
+        } else category = 'NotReproducibleAI';
+      }
+      else if (['notreproduciblepi', 'notrepropi'].includes(terminalOutcome)) {
+        category = 'NotReproduciblePI';
+        // Same as OtherDependencyIssues below: stored in its own Bugs column
+        // (not assigned_user_name) so it doesn't get confused with the
+        // reassigned/reporting user, if CRM recorded a dependency service for
+        // this Not Reproducible PI outcome too.
+        dependencyServiceName = crmValueText(crmField(record, 'Dependency_Service_Name'));
+      }
       else if (['accountspecificissue', 'accountspecific'].includes(terminalOutcome)) category = 'Account Specific Issue';
       else if (['aalamissue', 'aalamsissue'].includes(terminalOutcome)) category = 'AalamsIssue';
       else if (terminalOutcome === 'dependencyservice') {
@@ -448,9 +595,18 @@ const processCrmNotification = async ({ app, dataApp, body }) => {
     }
 
     for (const trackedBug of trackedBugs) {
+      // Normally the stored title just follows CRM. The exception is a rename
+      // that drops a NEW CASE / MissedRows / ZeroRows marker: that is a CRM
+      // reclassification of a bug centTrace is still timing, not a correction
+      // of what the AD picked up, so the recorded title stays as it was. This
+      // also keeps the marker readable on a later notification, since the
+      // rename and the closing transition can arrive as two separate saves.
+      const storedTitle = String(trackedBug.bug_title || '');
+      const dropsSubjectCategory = subjectCategoryPatterns
+        .some(pattern => pattern.test(storedTitle) && !pattern.test(subject));
       const metadataUpdate = {
         ROWID: trackedBug.ROWID,
-        ...(subject ? { bug_title: subject } : {}),
+        ...(subject && !dropsSubjectCategory ? { bug_title: subject } : {}),
         ...(feature ? { feature } : {}),
         ...(failureId ? { failure_id: failureId } : {}),
         ...(milestoneAndRelease ? { milestone: milestoneAndRelease.milestone, release_type: milestoneAndRelease.release } : {})
@@ -542,6 +698,62 @@ module.exports = async (req, res) => {
       currentUser = await app.userManagement().getCurrentUser();
     } catch (_) {}
     if (!currentUser) return send(res, 401, { error: 'Sign in is required to use centTrace.' });
+    const restrictionAnalysisMatch = path.match(/^\/crm\/restrictions\/(\d{1,30})\/analyse$/);
+    if (req.method === 'POST' && restrictionAnalysisMatch) {
+      const configuration = aalamConfiguration();
+      if (!configuration) return send(res, 503, { error: 'Aalam analysis is not configured for this Catalyst environment.' });
+
+      const recordId = restrictionAnalysisMatch[1];
+      // Leave time for session cleanup and the HTTP response within Catalyst's 30-second limit.
+      const signal = AbortSignal.timeout(26_000);
+      let record;
+      try {
+        const connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
+        record = await fetchCrmBugRecord(connection, recordId, signal);
+        const owner = record.Owner || record.owner || {};
+        const ownerId = String(owner.id || '');
+        const email = userEmail(currentUser);
+        const ownerEmail = userEmail(owner);
+        const crmUser = ownerId && !ownerEmail ? await findCrmUserByEmail(app, email, signal) : null;
+        const isOwner = ownerEmail
+          ? ownerEmail === email
+          : ownerId && ownerId === String(crmUser?.id || '');
+        if (String(record.id || '') !== recordId || !isOwner) {
+          return send(res, 403, { error: 'Analysis is available to the current CRM owner of this bug.' });
+        }
+      } catch (error) {
+        if (signal.aborted) return send(res, 504, { error: 'CRM did not verify ownership in time. Try again.' });
+        if (error.status === 404 || error.status === 204) {
+          return send(res, 404, { error: 'This bug is no longer available in CRM.' });
+        }
+        return send(res, 502, { error: 'Could not verify ownership of this bug in CRM. Try again.' });
+      }
+
+      const bug = {
+        unique_id: crmValueText(crmField(record, 'Unique_ID', 'UniqueID', 'Unique_Id')),
+        failure_id: crmValueText(crmField(record, 'FailureID', 'Failure_ID')),
+        report_name: crmValueText(crmField(record, 'Report_Name', 'ReportName'))
+      };
+      if (!bug.unique_id || !bug.failure_id || !bug.report_name) {
+        const missing = [
+          !bug.unique_id && 'Unique ID',
+          !bug.failure_id && 'Failure ID',
+          !bug.report_name && 'Report Name'
+        ].filter(Boolean);
+        return send(res, 422, { error: `The CRM record is missing ${missing.join(', ')}. Aalam needs these fields to identify the original failure.` });
+      }
+
+      try {
+        const result = await analyseRestrictionBug(configuration, bug, signal);
+        return send(res, 200, result);
+      } catch (_) {
+        if (signal.aborted) {
+          return send(res, 504, { error: 'Aalam did not finish the analysis in time. Try again.' });
+        }
+        return send(res, 502, { error: 'Aalam did not return a usable analysis. Try again.' });
+      }
+    }
+
     const userProfiles = dataApp.datastore().table('UserProfiles');
     const currentZuid = String(currentUser.zuid || currentUser.user_id || '');
     let savedProfile = null;
@@ -555,6 +767,7 @@ module.exports = async (req, res) => {
     // can still downgrade a specific user to STANDARD afterward.
     const profile = { role: ['ADMIN', 'STANDARD'].includes(savedRole) ? savedRole : 'ADMIN' };
     const isAdmin = profile.role === 'ADMIN';
+    const canUseCrmTools = userEmail(currentUser) === crmToolsOwnerEmail;
     const ownerFor = () => ({
       zuid: String(currentUser.zuid || currentUser.user_id || ''),
       name: resolveUserName(currentUser)
@@ -578,7 +791,7 @@ module.exports = async (req, res) => {
         const name = resolveUserName(user);
         return { user_zuid: zuid, user_name: stored?.user_name || name, email: stored?.email || email, role: String(stored?.role || 'ADMIN').toUpperCase(), is_active: stored?.is_active !== false };
       }).filter(user => user.user_zuid).sort((left, right) => left.user_name.localeCompare(right.user_name));
-      return send(res, 200, { users });
+      return send(res, 200, { users, crm_tools: canUseCrmTools });
     }
 
     if (req.method === 'POST' && path === '/profiles') {
@@ -596,7 +809,7 @@ module.exports = async (req, res) => {
     }
 
     if (req.method === 'POST' && path === '/crm/notifications/subscribe') {
-      if (!isAdmin) return send(res, 403, { error: 'CRM notification setup is available to Admin profiles only.' });
+      if (!canUseCrmTools) return send(res, 403, { error: 'CRM notification setup is not available for this account.' });
       const notifyUrl = String(process.env.CRM_NOTIFICATION_URL || '').trim();
       const token = String(process.env.CRM_NOTIFICATION_TOKEN || '').trim();
       const channelId = String(process.env.CRM_NOTIFICATION_CHANNEL_ID || '').trim();
@@ -645,31 +858,27 @@ module.exports = async (req, res) => {
     // "In Progress" bugs where CRM shows Fixed but centTrace never closes it.
     const crmBugDebugMatch = path.match(/^\/crm\/bugs\/(\d+)\/debug-tracking$/);
     if (req.method === 'GET' && crmBugDebugMatch) {
-      if (!isAdmin) return send(res, 403, { error: 'This diagnostic is available to Admin profiles only.' });
+      if (!canUseCrmTools) return send(res, 403, { error: 'This diagnostic is not available for this account.' });
       const connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
       try {
         const recordId = crmBugDebugMatch[1];
         const record = await fetchCrmBugRecord(connection, recordId);
         const trackingRows = automationTrackingRows(record, recordId);
-        const trackingRowTime = row => Date.parse(crmValueText(crmField(row, 'Modified_Time', 'Created_Time'))) || 0;
         const trackingRowsHaveDistinctTimes = new Set(trackingRows.map(trackingRowTime).filter(time => time > 0)).size > 1;
-        const latestTrackingRow = trackingRows.length
-          ? (trackingRowsHaveDistinctTimes
-            ? [...trackingRows].sort((rowA, rowB) => trackingRowTime(rowB) - trackingRowTime(rowA))[0]
-            : trackingRows[0])
-          : null;
+        const trackingRowsHaveDistinctIds = new Set(trackingRows.map(trackingRowId).filter(id => id !== null)).size > 1;
+        const latestTrackingRow = latestAutomationTrackingRow(trackingRows);
         const automationStatus = normalizedCategoryValue(crmField(
           latestTrackingRow, 'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
         )) || normalizedCategoryValue(crmField(
           record, 'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
         ));
-        const productIssueTrackingRow = trackingRows.find(row => ['productissue', 'mapexistingproductbug'].includes(normalizedCategoryValue(crmField(
-          row, 'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'
-        ))));
+        // Match the live webhook's Product Issue status values.
+        const productIssueTrackingRow = productIssueOutcomes.has(automationStatus)
+          ? latestTrackingRow
+          : null;
         const crmStatus = normalizedCategoryValue(crmField(record, 'Status', 'Bug_Status', 'BugStatus'));
         const terminalOutcome = automationStatus || crmStatus;
-        const closed = ['closed', 'fixed', 'resolved', 'notreproducibleai', 'notreproai', 'notreproduciblepi', 'notrepropi', 'accountspecificissue', 'accountspecific', 'dependencyservice', 'aalamissue', 'aalamsissue'].includes(terminalOutcome)
-          || terminalOutcome.startsWith('closed');
+        const closed = isClosedAutomationOutcome(terminalOutcome);
         // Also surface the actual centTrace Bugs row(s) this CRM record maps to,
         // including ones the live webhook query would NOT pick up (archived or
         // not currently INVESTIGATING) - this is the key difference between "the
@@ -749,11 +958,13 @@ module.exports = async (req, res) => {
           crmStatus,
           trackingRowCount: trackingRows.length,
           trackingRowsHaveDistinctTimes,
+          trackingRowsHaveDistinctIds,
           trackingRows: trackingRows.map((row, index) => ({
             index,
+            row_id: row?.id ?? null,
             automation_bug_status_raw: crmField(row, 'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus'),
             automation_bug_status_normalized: normalizedCategoryValue(crmField(row, 'Automation_Bug_Status', 'AutomationBugStatus', 'Automation_Status', 'AutomationStatus')),
-            modified_time_raw: crmField(row, 'Modified_Time', 'Created_Time'),
+            modified_time_raw: trackingRowModifiedTime(row),
             parent_id: (() => { const p = crmField(row, 'Parent_Id', 'ParentId'); return typeof p === 'object' ? p?.id : p; })(),
             is_latest: row === latestTrackingRow
           })),
@@ -834,22 +1045,7 @@ module.exports = async (req, res) => {
       const loggedInName = resolveUserName(currentUser);
       const identityKey = value => String(value || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
       const bugConnection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
-      const crmUsers = [];
-      try {
-        const usersConnection = await app.connections().getConnectionCredentials(crmUsersConnectionLinkName);
-        for (let page = 1; page <= 10; page += 1) {
-          const usersResponse = await fetch(`${crmApiBase}/users?type=AllUsers&page=${page}&per_page=200`, {
-            headers: { ...usersConnection.headers, Accept: 'application/json' }
-          });
-          const usersBody = await usersResponse.json().catch(() => ({}));
-          if (!usersResponse.ok) throw Error(usersBody.message || 'Unable to retrieve CRM users.');
-          crmUsers.push(...(usersBody.users || []));
-          if (!usersBody.info?.more_records) break;
-        }
-      } catch (error) {
-        console.warn('Unable to match the signed-in user through the CRM user directory:', error.message);
-      }
-      const loggedInCrmUser = crmUsers.find(user => userEmail(user) === loggedInEmail);
+      const loggedInCrmUser = await findCrmUserByEmail(app, loggedInEmail);
       const loggedInOwner = {
         id: String(loggedInCrmUser?.id || ''),
         name: loggedInCrmUser ? resolveUserName(loggedInCrmUser) : loggedInName,
@@ -922,9 +1118,9 @@ module.exports = async (req, res) => {
         if (!id) return send(res, 502, { error: 'CRM returned a Restriction bug without a record ID. CentTrace stopped instead of dropping it.' });
         recordsById.set(id, record);
       }
-      if (recordsById.size !== records.length) {
-        return send(res, 502, { error: 'CRM returned duplicate Restriction bugs across pages. Refresh to retry the complete sync.' });
-      }
+      // A live custom view can overlap across pages while CRM records change.
+      // Keep one record per CRM ID; overlap alone does not mean a page is missing.
+      // Token, batch-count and completion checks above still reject broken scans.
 
       const ownerMatches = record => {
         const owner = record.Owner || record.owner || {};
@@ -974,7 +1170,7 @@ module.exports = async (req, res) => {
       return send(res, 200, {
         bugs: ownRecords,
         owner_record_count: ownRecords.length,
-        crm_view_record_count: records.length,
+        crm_view_record_count: recordsById.size,
         crm_batch_count: requestCount,
         custom_view_url: restrictionCustomViewUrl,
         current_user: { name: loggedInName, email: loggedInEmail, crm_user_id: String(loggedInCrmUser?.id || '') }
@@ -1044,11 +1240,10 @@ module.exports = async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/long-pending') {
-      const ownerScope = isAdmin ? '' : ` WHERE owner_name = '${zcqlValue(resolveUserName(currentUser))}'`;
-      const saved = await dataApp.zcql().executeZCQLQuery(
-        `SELECT ${longPendingColumns} FROM LongPendingBugs${ownerScope} ORDER BY CREATEDTIME DESC LIMIT 200`
-      );
-      const bugsList = saved.map(record => record.LongPendingBugs || record);
+      const ownerName = resolveUserName(currentUser);
+      const saved = await readAllRows(longPendingBugs);
+      const bugsList = saved.filter(row => isAdmin || row.owner_name === ownerName)
+        .sort((left, right) => String(right.CREATEDTIME || '').localeCompare(String(left.CREATEDTIME || '')));
       // LongPendingBugs keeps at most one row per failure_id (the latest occurrence replaces the prior
       // row), so the real "how many times has this bug been reported" count must come from the Bugs table.
       // Use the Data Store iterable-row API (same proven pattern as /bugs/summary) instead of a raw ZCQL
@@ -1068,7 +1263,7 @@ module.exports = async (req, res) => {
       }
       return send(res, 200, {
         bugs: bugsList.map(bug => ({
-          ...bug,
+          ...Object.fromEntries(longPendingColumns.map(column => [column, bug[column]])),
           occurrence_count: occurrenceCounts[String(bug.failure_id || '').trim()] || 1
         }))
       });
@@ -1136,7 +1331,24 @@ module.exports = async (req, res) => {
       const saved = await dataApp.zcql().executeZCQLQuery(
         `SELECT ${bugColumns} FROM Bugs WHERE failure_id = '${zcqlValue(failureId)}'${isAdmin ? '' : ` AND owner_zuid = '${zcqlValue(String(currentUser.zuid || currentUser.user_id || ''))}'`} ORDER BY CREATEDTIME DESC LIMIT 200`
       );
-      return send(res, 200, { bugs: saved.map(record => record.Bugs || record) });
+      const bugsList = saved.map(record => record.Bugs || record);
+      // Unique_ID is a CRM-only field (not persisted on the Bugs row), so it is
+      // looked up live from CRM for each occurrence. This lets an owner jump
+      // straight to the case's current CRM status without opening every link.
+      try {
+        const connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
+        await Promise.all(bugsList.map(async bug => {
+          const crmRecordId = crmRecordIdFromLink(bug.bug_link);
+          if (!crmRecordId) { bug.unique_id = ''; return; }
+          try {
+            const record = await fetchCrmBugRecord(connection, crmRecordId);
+            bug.unique_id = String(crmField(record, 'Unique_ID', 'UniqueID', 'Unique_Id') || '');
+          } catch (_) { bug.unique_id = ''; }
+        }));
+      } catch (_) {
+        bugsList.forEach(bug => { bug.unique_id = ''; });
+      }
+      return send(res, 200, { bugs: bugsList });
     }
 
     const longPendingLogsMatch = path.match(/^\/long-pending\/([^/]+)\/logs$/);
@@ -1169,7 +1381,7 @@ module.exports = async (req, res) => {
       const existing = await findExistingFailure(failureId);
       const ownerScope = isAdmin ? '' : ` AND owner_name = '${zcqlValue(resolveUserName(currentUser))}'`;
       const existingLongPendingRows = failureId ? await dataApp.zcql().executeZCQLQuery(
-        `SELECT ${longPendingColumns} FROM LongPendingBugs WHERE failure_id = '${zcqlValue(failureId)}'${ownerScope} ORDER BY CREATEDTIME DESC LIMIT 1`
+        `SELECT ${longPendingColumns.join(', ')} FROM LongPendingBugs WHERE failure_id = '${zcqlValue(failureId)}'${ownerScope} ORDER BY CREATEDTIME DESC LIMIT 1`
       ) : [];
       const existingLongPending = existingLongPendingRows[0]
         && (existingLongPendingRows[0].LongPendingBugs || existingLongPendingRows[0]);
@@ -1219,19 +1431,23 @@ module.exports = async (req, res) => {
 
     if (req.method === 'GET' && path === '/bugs/fixed-this-week') {
       const ownerZuid = String(currentUser?.zuid || currentUser?.user_id || '');
-      if (!ownerZuid) return send(res, 200, { fixed_this_week: 0 });
+      if (!ownerZuid) return send(res, 200, { fixed_this_week: 0, actual_fixed_this_week: 0 });
       const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
       const calendarToday = new Date(`${todayDate}T00:00:00Z`);
       const weekStart = new Date(calendarToday);
       weekStart.setUTCDate(weekStart.getUTCDate() - weekStart.getUTCDay());
       const weekStartDate = weekStart.toISOString().slice(0, 10);
-      const saved = await dataApp.zcql().executeZCQLQuery(
-        `SELECT verified_date FROM Bugs WHERE is_archived = false AND status = 'FIXED' AND owner_zuid = '${zcqlValue(ownerZuid)}' AND verified_date >= '${weekStartDate}' AND verified_date <= '${todayDate}' LIMIT 200`
+      const saved = await readAllRows(bugs);
+      const completedThisWeek = saved.filter(bug =>
+        isStoredBugOwner(bug, currentUser)
+        && String(bug.status || '').toUpperCase() === 'FIXED'
+        && String(bug.is_archived || '').toLowerCase() !== 'true'
+        && String(bug.verified_date || '') >= weekStartDate
+        && String(bug.verified_date || '') <= todayDate
       );
-      const fixedThisWeek = saved
-        .map(record => record.Bugs || record)
-        .filter(bug => String(bug.verified_date || '') >= weekStartDate && String(bug.verified_date || '') <= todayDate).length;
-      return send(res, 200, { fixed_this_week: fixedThisWeek });
+      const fixedCategories = new Set(['AutomationCodeFix', 'AlreadyFixed_AI']);
+      const actualFixedThisWeek = completedThisWeek.filter(bug => fixedCategories.has(String(bug.category || '').trim())).length;
+      return send(res, 200, { fixed_this_week: completedThisWeek.length, actual_fixed_this_week: actualFixedThisWeek });
     }
 
     if (req.method === 'GET' && path === '/bugs') {
@@ -1391,7 +1607,7 @@ module.exports = async (req, res) => {
 
     const activeBugForTimer = async rowId => {
       const stored = await dataApp.zcql().executeZCQLQuery(
-        `SELECT ROWID, owner_zuid, status, total_elapsed_seconds FROM Bugs WHERE ROWID = ${rowId} LIMIT 1`
+        `SELECT ROWID, owner_zuid, status, total_elapsed_seconds, bug_title FROM Bugs WHERE ROWID = ${rowId} LIMIT 1`
       );
       const bug = stored[0] && (stored[0].Bugs || stored[0]);
       if (!bug) return { error: 'Bug record was not found.', status: 404 };
@@ -1405,10 +1621,20 @@ module.exports = async (req, res) => {
       return { bug };
     };
     const timerSessionsFor = async rowId => {
-      const rows = await dataApp.zcql().executeZCQLQuery(
-        `SELECT ROWID, started_at, ended_at, elapsed_seconds, session_status FROM DebugSessions WHERE bug_id = ${rowId} ORDER BY CREATEDTIME ASC`
+      let sessionRows;
+      try {
+        const rows = await dataApp.zcql().executeZCQLQuery(
+          `SELECT ROWID, started_at, ended_at, elapsed_seconds, session_status, CREATEDTIME FROM DebugSessions WHERE bug_id = ${rowId}`
+        );
+        sessionRows = rows.map(record => record.DebugSessions || record);
+      } catch (error) {
+        if (error.message !== 'Error occurred during query processing') throw error;
+        // Catalyst can intermittently reject even the unsorted session query.
+        sessionRows = (await readAllRows(sessions)).filter(session => String(session.bug_id) === rowId);
+      }
+      return sessionRows.sort((left, right) =>
+        String(left.CREATEDTIME || '').localeCompare(String(right.CREATEDTIME || ''))
       );
-      return rows.map(record => record.DebugSessions || record);
     };
     const elapsedBetween = (startedAt, endedAt) => {
       const start = new Date(String(startedAt || '').replace(' ', 'T') + 'Z').getTime();
@@ -1424,9 +1650,18 @@ module.exports = async (req, res) => {
       if (active.error) return send(res, active.status, { error: active.error });
       const sessionRows = await timerSessionsFor(rowId);
       const requestedSessionId = String(body.session_id || '').trim();
-      const runningSession = sessionRows.find(session => String(session.session_status || '').toUpperCase() === 'RUNNING'
-        && (!/^\d+$/.test(requestedSessionId) || String(session.ROWID) === requestedSessionId));
-      if (!runningSession?.ROWID) return send(res, 409, { error: 'This debugging timer is already paused.' });
+      const runningSessions = sessionRows.filter(session => String(session.session_status || '').toUpperCase() === 'RUNNING');
+      if (!runningSessions.length && sessionRows.some(session => String(session.session_status || '').toUpperCase() === 'PAUSED')) {
+        const totalElapsed = sessionRows.reduce((total, session) => total + Number(session.elapsed_seconds || 0), 0);
+        if (Number(active.bug.total_elapsed_seconds || 0) !== totalElapsed) {
+          await bugs.updateRow({ ROWID: rowId, total_elapsed_seconds: totalElapsed });
+        }
+        return send(res, 200, { row_id: rowId, paused: true, total_elapsed_seconds: totalElapsed });
+      }
+      const runningSession = runningSessions.find(session =>
+        !/^\d+$/.test(requestedSessionId) || String(session.ROWID) === requestedSessionId
+      );
+      if (!runningSession?.ROWID) return send(res, 409, { error: 'The selected debugging session is no longer running.' });
       const endedAt = catalystDateTime(body.ended_at) || catalystDateTime(Date.now());
       const segmentElapsed = elapsedBetween(runningSession.started_at, endedAt);
       await sessions.updateRow({
@@ -1544,23 +1779,35 @@ module.exports = async (req, res) => {
       const body = await readBody(req);
       const rowId = String(body.row_id || '').trim();
       if (!/^\d+$/.test(rowId)) return send(res, 400, { error: 'A valid row_id is required.' });
-      const category = String(body.category || '').trim();
+      const requestedCategory = String(body.category || '').trim();
       const assignedUserName = String(body.assigned_user_name || '').trim();
       const assignedUserZuid = String(body.assigned_user_zuid || '').trim();
-      if (!category || category.length > 100) return send(res, 400, { error: 'A category is required.' });
+      const hasNotes = Object.prototype.hasOwnProperty.call(body, 'notes');
+      const notes = String(body.notes || '').trim();
+      if (!requestedCategory || requestedCategory.length > 100) return send(res, 400, { error: 'A category is required.' });
       if (assignedUserZuid && !assignedUserName) return send(res, 400, { error: 'The assigned user name is required.' });
+      if (notes.length > 4000) return send(res, 400, { error: 'Debugging notes must be 4000 characters or fewer.' });
       const matches = await dataApp.zcql().executeZCQLQuery(`SELECT ${bugColumns} FROM Bugs WHERE ROWID = ${rowId} LIMIT 1`);
       const bug = matches[0] && (matches[0].Bugs || matches[0]);
       if (!bug) return send(res, 404, { error: 'Bug record was not found.' });
-      // Editing category/assignee on a closed bug is owner-only; Admin can
-      // view but not modify another owner's bug.
+      // Editing category/assignee/notes on a closed bug is owner-only; Admin
+      // can view but not modify another owner's bug.
       if (!isStoredBugOwner(bug, currentUser)) return send(res, 403, { error: 'You can edit only your own bugs.' });
       if (String(bug.status || '').toUpperCase() !== 'FIXED') return send(res, 409, { error: 'Only closed bugs can be edited.' });
+      // Same NEW CASE / MissedRows / ZeroRows override as /bugs/complete:
+      // re-classifying a marked bug away from its forced category must never
+      // stick (see forcedCategoryForTitle above).
+      const forcedCategory = forcedCategoryForTitle(bug.bug_title);
+      const category = forcedCategory || requestedCategory;
+      const finalAssignedUserName = forcedCategory ? '' : assignedUserName;
+      const finalAssignedUserZuid = forcedCategory ? '' : assignedUserZuid;
       await bugs.updateRow({
-        ROWID: rowId, category, assigned_user_name: assignedUserName, assigned_user_zuid: assignedUserZuid
+        ROWID: rowId, category, assigned_user_name: finalAssignedUserName, assigned_user_zuid: finalAssignedUserZuid,
+        ...(hasNotes ? { notes } : {})
       });
       return send(res, 200, {
-        row_id: rowId, category, assigned_user_name: assignedUserName, assigned_user_zuid: assignedUserZuid
+        row_id: rowId, category, assigned_user_name: finalAssignedUserName, assigned_user_zuid: finalAssignedUserZuid,
+        notes: hasNotes ? notes : String(bug.notes || '')
       });
     }
 
@@ -1583,9 +1830,17 @@ module.exports = async (req, res) => {
       const runningElapsed = runningSession ? elapsedBetween(runningSession.started_at, endedAt) : 0;
       const elapsedSeconds = sessionRows.reduce((total, session) => total + (runningSession && String(session.ROWID) === String(runningSession.ROWID)
         ? runningElapsed : Number(session.elapsed_seconds || 0)), 0);
+      // A NEW CASE / MissedRows / ZeroRows bug always closes under that
+      // category, the same rule the CRM webhook enforces, so a mis-click in
+      // the manual "choose the best category" picker can never save a
+      // contradicting category (e.g. PI_Filed_via_Prediction) on a bug whose
+      // title still carries one of these markers.
+      const forcedCategory = forcedCategoryForTitle(active.bug.bug_title);
+      const category = forcedCategory || body.category || uncategorized;
       await bugs.updateRow({
-        ROWID: rowId, category: body.category || uncategorized, feature: body.feature || '', notes: body.notes || '',
-        assigned_user_name: body.assigned_user_name || '', assigned_user_zuid: body.assigned_user_zuid || '',
+        ROWID: rowId, category, feature: body.feature || '', notes: body.notes || '',
+        assigned_user_name: forcedCategory ? '' : (body.assigned_user_name || ''),
+        assigned_user_zuid: forcedCategory ? '' : (body.assigned_user_zuid || ''),
         status: 'FIXED', verified_date: body.verified_date || new Date().toISOString().slice(0, 10), total_elapsed_seconds: elapsedSeconds
       });
       let completedSessionId = runningSession?.ROWID || '';
@@ -1610,7 +1865,8 @@ module.exports = async (req, res) => {
         session_id: completedSessionId,
         total_elapsed_seconds: elapsedSeconds,
         owner_zuid: owner.zuid,
-        owner_name: owner.name
+        owner_name: owner.name,
+        category
       });
     }
 
