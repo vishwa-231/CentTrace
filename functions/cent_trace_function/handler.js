@@ -275,6 +275,78 @@ const fetchCrmBugRecord = async (connection, recordId, signal) => {
   throw error;
 };
 
+const activeFiledBugStatuses = new Set(['open', 'reopen', 'reopened', 'tobetested', 'inprogress']);
+
+async function findReleaseBuildFilings(connection, recordId, bug, signal) {
+  const viewId = String(process.env.CRM_RELEASE_BUILD_BUGS_VIEW_ID || '').trim();
+  if (viewId && !/^\d+$/.test(viewId)) throw Error('The Release Build Bugs view ID is invalid.');
+  const escapeCriterion = value => value.replace(/[\\(),]/g, '\\$&');
+  const fields = 'Name,FailureID,Unique_ID,Layout,Status,Owner,Created_Time';
+  const matches = new Map();
+  let pageToken = '';
+  const tokens = new Set();
+  const pageLimit = viewId ? 500 : 10;
+
+  for (let page = 1; page <= pageLimit; page += 1) {
+    const params = new URLSearchParams({ per_page: '200' });
+    if (viewId) {
+      params.set('cvid', viewId);
+      params.set('fields', fields);
+      if (pageToken) params.set('page_token', pageToken);
+      else params.set('page', '1');
+    } else {
+      params.set('page', String(page));
+      params.set('criteria', `(FailureID:equals:${escapeCriterion(bug.failure_id)})`);
+    }
+    const response = await fetch(`${crmApiBase}/Bugs${viewId ? '' : '/search'}?${params}`, {
+      headers: { ...connection.headers, Accept: 'application/json' }, signal
+    });
+    if (response.status === 204 && page === 1) return [];
+    const body = await response.json().catch(() => ({}));
+    if (!viewId && body.code === 'OAUTH_SCOPE_MISMATCH') {
+      throw Error('CRM search requires the ZohoSearch.securesearch.READ grant or a configured Release Build Bugs view.');
+    }
+    const { data, info } = body;
+    if (!response.ok || !Array.isArray(data) || typeof info?.more_records !== 'boolean' ||
+        (info.count !== undefined && Number(info.count) !== data.length) || (info.more_records && !data.length)) {
+      throw Error('CRM did not return a complete filings result.');
+    }
+    for (const record of data) {
+      const failureId = crmValueText(crmField(record, 'FailureID', 'Failure_ID'));
+      if (!failureId.includes(bug.failure_id)) continue;
+      const uniqueId = crmValueText(crmField(record, 'Unique_ID', 'UniqueID', 'Unique_Id'));
+      const layout = normalizedCategoryValue(crmField(record, 'Layout', 'Layout_Name', '$layout'));
+      const id = String(record.id || '');
+      if (id === recordId || (layout && layout !== 'releasebuildbugs' && !/^\d+$/.test(layout)) ||
+          !uniqueId.includes(bug.unique_id)) continue;
+      if (!/^\d+$/.test(id) || (!viewId && layout !== 'releasebuildbugs')) {
+        throw Error('CRM did not return the fields needed to verify matching filings.');
+      }
+      const status = crmValueText(crmField(record, 'Status', 'Bug_Status', 'BugStatus'));
+      matches.set(id, {
+        id,
+        key: crmValueText(crmField(record, 'Bug_Key', 'Bug_ID', 'Bug_Number')),
+        name: crmValueText(crmField(record, 'Name')),
+        status,
+        active: activeFiledBugStatuses.has(normalizedCategoryValue(status)),
+        owner: crmValueText(crmField(record, 'Owner')),
+        created_time: crmValueText(crmField(record, 'Created_Time')),
+        url: `https://crm.zoho.in/crm/crmlaunchpad/tab/CustomModule2/${id}`
+      });
+    }
+    if (!info.more_records) {
+      return [...matches.values()].sort((left, right) => Number(right.active) - Number(left.active) ||
+        right.created_time.localeCompare(left.created_time));
+    }
+    if (viewId) {
+      pageToken = String(info.next_page_token || '').trim();
+      if (!pageToken || tokens.has(pageToken)) throw Error('CRM did not return a new filings page token.');
+      tokens.add(pageToken);
+    }
+  }
+  throw Error('Matching CRM filings could not be fully checked within the CRM pagination limit.');
+}
+
 const findCrmUserByEmail = async (app, email, signal) => {
   if (!email) return undefined;
   const crmUsers = [];
@@ -698,17 +770,21 @@ module.exports = async (req, res) => {
       currentUser = await app.userManagement().getCurrentUser();
     } catch (_) {}
     if (!currentUser) return send(res, 401, { error: 'Sign in is required to use centTrace.' });
-    const restrictionAnalysisMatch = path.match(/^\/crm\/restrictions\/(\d{1,30})\/analyse$/);
-    if (req.method === 'POST' && restrictionAnalysisMatch) {
-      const configuration = aalamConfiguration();
-      if (!configuration) return send(res, 503, { error: 'Aalam analysis is not configured for this Catalyst environment.' });
+    const restrictionAnalysisMatch = path.match(/^\/crm\/restrictions\/(\d{1,30})\/(analyse|filed-bugs)$/);
+    const lookUpFilings = req.method === 'GET' && restrictionAnalysisMatch?.[2] === 'filed-bugs';
+    if (lookUpFilings || (req.method === 'POST' && restrictionAnalysisMatch?.[2] === 'analyse')) {
+      const configuration = lookUpFilings ? null : aalamConfiguration();
+      if (!lookUpFilings && !configuration) {
+        return send(res, 503, { error: 'Aalam analysis is not configured for this Catalyst environment.' });
+      }
 
       const recordId = restrictionAnalysisMatch[1];
       // Leave time for session cleanup and the HTTP response within Catalyst's 30-second limit.
       const signal = AbortSignal.timeout(26_000);
       let record;
+      let connection;
       try {
-        const connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
+        connection = await app.connections().getConnectionCredentials(crmConnectionLinkName);
         record = await fetchCrmBugRecord(connection, recordId, signal);
         const owner = record.Owner || record.owner || {};
         const ownerId = String(owner.id || '');
@@ -734,13 +810,23 @@ module.exports = async (req, res) => {
         failure_id: crmValueText(crmField(record, 'FailureID', 'Failure_ID')),
         report_name: crmValueText(crmField(record, 'Report_Name', 'ReportName'))
       };
-      if (!bug.unique_id || !bug.failure_id || !bug.report_name) {
+      if (!bug.unique_id || !bug.failure_id || (!lookUpFilings && !bug.report_name)) {
         const missing = [
           !bug.unique_id && 'Unique ID',
           !bug.failure_id && 'Failure ID',
-          !bug.report_name && 'Report Name'
+          !lookUpFilings && !bug.report_name && 'Report Name'
         ].filter(Boolean);
         return send(res, 422, { error: `The CRM record is missing ${missing.join(', ')}. Aalam needs these fields to identify the original failure.` });
+      }
+
+      if (lookUpFilings) {
+        try {
+          return send(res, 200, { records: await findReleaseBuildFilings(connection, recordId, bug, signal) });
+        } catch (error) {
+          return send(res, signal.aborted ? 504 : 502, {
+            error: signal.aborted ? 'CRM did not finish checking filed bugs in time.' : error.message
+          });
+        }
       }
 
       try {

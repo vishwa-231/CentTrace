@@ -63,6 +63,7 @@ async function runAnalysis(t, owner, options = {}) {
         : {
           structuredContent: {
             analysis: 'The reported step failed with an unexpected row count.',
+            original_failure: options.originalFailure,
             runs: options.runs || [run('Default'), run('RB', 'progressed_past_original_step'), run('DB')]
           }
         };
@@ -143,6 +144,26 @@ test('an absent report or unsupported recurrence leaves the result Inconclusive'
   assert.deepEqual(body.runs.map(result => result.outcome), ['passed', 'inconclusive', 'inconclusive']);
 });
 
+test('Restriction analysis returns case results, failure positions and case start times', async t => {
+  const { status, body, calls } = await runAnalysis(t, { id: 'crm-owner' }, {
+    runs: [
+      { ...run('Default'), case_result: 'passed', case_start_time: '2026-12-12T02:46:36' },
+      { ...run('RB', 'inconclusive'), case_result: 'failed', failure_position: 'before', case_start_time: '2026-12-12T03:14:15+05:30' },
+      { ...run('DB', 'progressed_past_original_step'), case_result: 'failed', failure_position: 'after' }
+    ]
+  });
+  assert.equal(status, 200);
+  assert.equal(body.verdict, 'Inconclusive');
+  assert.deepEqual(body.runs.map(({ case_result, failure_position, case_start_time }) => [
+    case_result, failure_position, case_start_time
+  ]), [
+    ['passed', undefined, '2026-12-12T02:46:36'],
+    ['failed', 'before', '2026-12-12T03:14:15+05:30'],
+    ['failed', 'after', undefined]
+  ]);
+  assert.match(calls[2].body.params.arguments.instructions, /Use Case Starts/);
+});
+
 test('Restriction analysis checks TB when configured as a report type', async t => {
   const { status, body, calls } = await runAnalysis(t, { id: 'crm-owner' }, {
     reportTypes: 'Default,RB,TB',
@@ -151,6 +172,25 @@ test('Restriction analysis checks TB when configured as a report type', async t 
   assert.equal(status, 200);
   assert.equal(body.verdict, 'NotReproduced');
   assert.deepEqual(calls[2].body.params.arguments.report_types, ['Default', 'RB', 'TB']);
+});
+
+test('Restriction analysis exposes the short issue note and exact identifiers from CRM', async t => {
+  const { status, body } = await runAnalysis(t, { id: 'crm-owner' }, {
+    originalFailure: {
+      note: 'The report showed no matching results.',
+      url: 'https://aalam.example.test/reports/original',
+      failure_id: 'generated-failure',
+      unique_id: 'generated-case',
+      file_refs: ['branch:Example.java:42']
+    }
+  });
+  assert.equal(status, 200);
+  assert.equal(body.failure_id, 'FAIL-789');
+  assert.equal(body.unique_id, 'CASE-456');
+  assert.deepEqual(body.original_failure, {
+    note: 'The report showed no matching results.',
+    url: 'https://aalam.example.test/reports/original'
+  });
 });
 
 test('Restriction analysis identifies missing CRM fields without calling Aalam', async t => {

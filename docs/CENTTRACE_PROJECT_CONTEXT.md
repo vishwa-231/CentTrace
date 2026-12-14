@@ -1,6 +1,6 @@
 # centTrace project context
 
-Last updated: 2026-12-13
+Last updated: 2026-12-15
 
 ## Purpose
 
@@ -20,10 +20,11 @@ The application requires Zoho/Catalyst sign-in. Data Store access is performed b
 - `cent-trace/public/tracker/long-pending-dashboard.js`: Long Pending Issues dashboard and findings logs.
 - `cent-trace/public/tracker/unstabilized-cases.js`: NEW CASE/Unique ID dashboard and Stabilized workflow.
 - `cent-trace/public/tracker/restriction.js`: signed-in user's bugs from the CRM Restriction custom view, including the per-row Aalam analysis dialog.
+- `cent-trace/public/tracker/restriction-analysis-sync.js`: account-scoped Web Locks for queued and running analyses, with BroadcastChannel updates and report delivery to other tabs.
 - `cent-trace/public/tracker/profiles.js`: Admin profile management.
 - `cent-trace/public/tracker/views.js`: hash/view navigation, role visibility, and triggering the page-change animation.
 - `cent-trace/public/tracker/page-transitions.css`: sidebar hover/active polish and the page-change animation (purely visual; no data or flow logic).
-- `cent-trace/public/tracker/dropdowns.js`: shared outside-click, Escape, view-change, and dialog-close behavior for custom dropdowns.
+- `cent-trace/public/tracker/dropdowns.js`: shared picker for AI Integrations and Restriction, plus outside-click, Escape, view-change, and dialog-close behavior for custom dropdowns.
 - `cent-trace/public/tracker/analytics.css` and `timer.css`: tracker UI styles.
 - `functions/cent_trace_function/handler.js`: all backend endpoints, Data Store access, Catalyst profiles, and CRM reads. `aalam-analysis.js` invokes the configured Aalam MCP tool.
 - `functions/cent_trace_function/test/`: Node built-in test suite (`npm test` from `functions/cent_trace_function/`, no extra dependencies). `support/crmHarness.js` runs the real `POST /crm/notifications/webhook` route with a fake Catalyst SDK, fake CRM `fetch`, and fake Data Store, so `crmWebhookCategories.test.js` characterizes how a CRM edit becomes a centTrace category (Product Issue vs later Fixed, prediction reporters, closure outcomes, changeset classification, NEW CASE/MissedRows/ZeroRows priority, Release Build, owner transfer, the CRM settling delay and status freshness, latest-tracking-row selection, and the persisted session/bug fields). Run it after any change to the webhook categorization in `handler.js`; when a CRM categorization rule intentionally changes, update the matching test in the same change.
@@ -124,7 +125,7 @@ The function performs CRM GET requests only. Never modify CRM data.
 
 Required Catalyst Connection Link Names:
 
-- `crm_bug_lookup`: reads Bugs custom-module records and manages its change-notification subscription. OAuth scopes: `ZohoCRM.modules.READ` and `ZohoCRM.notifications.CREATE`.
+- `crm_bug_lookup`: reads Bugs custom-module records using `ZohoCRM.modules.READ`, searches prior filings using `ZohoSearch.securesearch.READ`, and creates or renews the CRM notification subscription using `ZohoCRM.notifications.CREATE`. The 2026-12-14 Development connection screenshot confirms that the connection is active and all three scopes are granted.
 - `crm_org_users`: reads all CRM organization users. Minimum OAuth scope: `ZohoCRM.users.READ`.
 
 The active Development project has connected resources with link names `crm_bug_lookup` and `crm_org_users`, matching the function constants. It also has `crm_restriction_bugs_user`, which the current function does not use. The restriction connection must not be substituted for `crm_bug_lookup` because it has broader module access and does not supply the notification permission.
@@ -180,11 +181,27 @@ CRM bug changes are received at `POST /crm/notifications/webhook`. This is the o
 
 ## Restriction analysis with Aalam
 
-Each Restriction row has an **Analyse** button. The dialog shows the selected bug, a reproduction verdict, and evidence from each latest automation report. The action is advisory and makes no CRM or Data Store changes. It calls `POST /crm/restrictions/:recordId/analyse` with the signed-in Catalyst session. The backend fetches the current CRM record and verifies its owner by email or CRM user ID before reading the current Unique ID, Failure ID, and Report Name from that record. A missing field returns an actionable error. A row that remains visible after a CRM reassignment requires the current CRM owner to run the analysis.
+The [Restriction bug analysis guide](RESTRICTION_BUG_ANALYSIS_GUIDE.md) explains the workflow and verdicts for managers and other non-programmers.
+
+The analysis dialog offers **Start debugging** for a bug whose Restriction row can start a timer. Both buttons use the same timer start and duplicate Failure ID confirmation. A successful start closes the analysis dialog and opens the CRM bug. Cancelling the confirmation leaves the report open.
+
+Each Restriction row has an **Analyse** button. The dialog shows the selected bug, a reproduction verdict, and a card for each automation report with its name, case result, failure position when applicable, and case start time. The action is advisory and makes no CRM or Data Store changes. It calls `POST /crm/restrictions/:recordId/analyse` with the signed-in Catalyst session. The backend fetches the current CRM record and verifies its owner by email or CRM user ID before reading the current Unique ID, Failure ID, and Report Name from that record. A missing field returns an actionable error. A row that remains visible after a CRM reassignment requires the current CRM owner to run the analysis.
+
+The Restriction dialog retains the complete response from Aalam or the local CLI in signed-in, tab-scoped browser session storage. Once a report is ready, the row button changes to **Analysed**. Clicking it opens the saved report for verification, including after a reload in the same tab. **Re-analyse** starts a fresh Local AI run for the selected bug, including when Aalam produced the previous report. The dialog displays progress above the previous report and replaces it only on success. If the bridge is disconnected, the dialog asks the user to connect a CLI in AI Integrations and preserves the previous report. An in-progress run can finish after the dialog is dismissed. A report is cleared when a tracker or CRM refresh detects the bug has closed or is no longer available to the owner. Failed requests can be retried, and sign-out clears the tab's saved reports.
+
+Restriction supports selecting eligible rows across pages and search filters. **Select page** applies to eligible rows on the current page. **Analyse selected** runs the chosen provider for each bug, up to three at a time with Aalam and one at a time with the local bridge. Rows display their queue or run status, then let users open individual reports or retry failed analyses. Selection, progress, and reports use the same CRM bug ID. Long row details wrap, and narrow layouts stack the title, labelled details, and actions within each row. Within the same browser and signed-in account, tabs show the same queued and running states, prevent duplicate requests for those bugs, and receive completed reports into tab session storage. The batch runs in the tab that started it. If that tab closes, the browser releases its reservations so other tabs can retry unfinished bugs.
 
 The first analysis stage determines whether the original failure still reproduces. The read-only Aalam workflow uses `getMethodDetails` and `getMethodRunHistory` with the case's Unique ID, `get_report_failure_history` with the Failure ID or resolved CommonFailure ID, and `get_report_case_details` to compare the original CRM report against the latest completed reports. It compares the original failing step and signature and summarizes findings from the step/API logs.
 
+**Original failure** shows a short issue note and two labelled, copyable identifiers. The note comes from the analysis. The exact Failure ID and Unique ID come from the CRM record used for the run. Older saved reports still show the identifiers available on the Restriction row and can be re-analysed to generate the short note. Branch, class, and line references stay out of this section.
+
+Case start times come from the matching case execution’s start metadata or the timestamp attached to the **Use Case Starts** marker in its steps log. The cards display zoned timestamps in IST and preserve the logged wall time when the source does not specify a zone. Older saved reports show unavailable fields when their structured response lacks the new details.
+
 centTrace returns `Reproduced` when a latest report confirms the same failure. It returns `NotReproduced` when every requested report confirms a pass or progress beyond the original failing step. Missing or ambiguous comparisons otherwise produce `Inconclusive`.
+
+When a Restriction analysis returns `Reproduced`, either provider's dialog calls `GET /crm/restrictions/:recordId/filed-bugs`. The authenticated endpoint verifies ownership of the selected bug and reads its current CRM identifiers. It checks the Release Build Bugs layout, Failure ID contains the current Failure ID, and Unique ID contains the current Unique ID. It deduplicates matching records by CRM ID, excludes the selected record, and reports past and active filings across owners. The dialog groups these findings under **Active bugs** and **Other bugs**. Rows show the linked title, a status badge, and the filing date. The dialog saves these findings with the analysis, and Re-analyse refreshes them. A lookup error is shown alongside the reproduction evidence.
+
+Set the optional Catalyst function variable `CRM_RELEASE_BUILD_BUGS_VIEW_ID` to a CRM Bugs custom view whose filter is Layout = Release Build Bugs and that includes all statuses. The existing module-read grant can read an accessible view. Without a configured view the endpoint uses CRM Search Records, which also requires `ZohoSearch.securesearch.READ` on `crm_bug_lookup`. Verify either the view or search grant in the target project before enabling the feature for users. Source and candidate CRM records are read-only.
 
 The adapter currently targets a synchronous workflow tool that accepts `unique_id`, `failure_id`, `report_name`, `report_types`, and `instructions`. The four Aalam commands and their report comparison rules are in the instructions. Direct calls to those tools require the actual Aalam MCP schemas and a reachable endpoint.
 
@@ -195,7 +212,7 @@ The adapter currently targets a synchronous workflow tool that accepts `unique_i
 | `AALAM_MCP_REPORT_TYPES` | Comma-separated types to check. Defaults to `Default,RB,DB`. Supports `TB` for report sets that require it. |
 | `AALAM_MCP_BEARER_TOKEN` | Server-side bearer credential when required by the endpoint |
 
-The adapter accepts the response as MCP structured content or a single JSON text block. Its fields are a non-empty `analysis` summary and a `runs` array with one entry per requested report type. Each entry has `report_type`, `report_name`, `outcome` (`reproduced`, `passed`, `progressed_past_original_step`, or `inconclusive`), and `evidence`. The CRM verification and Aalam call share a 26-second request budget because Catalyst Advanced I/O has a 30-second ceiling. Tests use a fake Aalam MCP endpoint. The actual endpoint, authentication method, tool schema, and live report coverage still need verification before deployment. [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) [Catalyst Advanced I/O documentation](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/)
+The adapter accepts the response as MCP structured content or a single JSON text block. Its fields are a non-empty `analysis` summary and a `runs` array with one entry per requested report type. Each entry has `report_type`, `report_name`, `outcome` (`reproduced`, `passed`, `progressed_past_original_step`, or `inconclusive`), and `evidence`. New responses also include `case_result`, `failure_position`, and `case_start_time`. The CRM verification and Aalam call share a 26-second request budget because Catalyst Advanced I/O has a 30-second ceiling. Tests use a fake Aalam MCP endpoint. The actual endpoint, authentication method, tool schema, and live report coverage still need verification before deployment. [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) [Catalyst Advanced I/O documentation](https://docs.catalyst.zoho.com/en/serverless/help/functions/advanced-io/)
 
 ## Local CLI bridge
 
@@ -203,7 +220,7 @@ The adapter accepts the response as MCP structured content or a single JSON text
 
 **AI Integrations** appears below Profiles and is available to all signed-in users. The setup form can generate a local config for Codex or GitHub Copilot. Other CLIs can be configured locally with their own argument templates. Connect with the generated token once the bridge is running. The browser keeps the token and selected profile and model in tab session storage for the signed-in user and verifies them with the bridge after a reload. Disconnect, sign-out, and an authentication rejection clear the saved connection. The browser talks directly to the bridge, which needs the exact centTrace origin on its allowlist and any required browser local-network permission. Use a CLI signed in on the same computer and a local automation checkout.
 
-Users can run a project prompt from AI Integrations or select **Run with local AI** in the Restriction Analyse dialog. The dialog also supports the existing Aalam server-side analysis. A local Restriction prompt includes the selected bug's identifiers and asks the configured agent to inspect historical runs, similar failures, the latest Default/RB/DB reports, and the local automation code. Configure read-only Aalam and centTrace tools in the CLI to provide that evidence. Local output is displayed as plain text and does not apply CRM transitions.
+Users can run a project prompt from AI Integrations or select **Run with local AI** in the Restriction Analyse dialog. The dialog also supports the existing Aalam server-side analysis. A local Restriction prompt includes the selected bug's identifiers and asks the configured agent to inspect historical runs, similar failures, the latest Default/RB/DB reports, and the local automation code. Configure read-only Aalam and centTrace tools in the CLI to provide that evidence. The local Restriction prompt requests JSON for a highlighted verdict, recommended action, original failure, the case result, failure position, and case start time for each report, similar failure history, and gaps. A response outside that format remains viewable as plain text. Local output is advisory and does not apply CRM transitions.
 
 Start it with `node local-bridge/bridge.js [config-path]`. The default config path is `~/centriz-bridge/config.json`. Keep the config private and use a randomly generated token (`openssl rand -hex 32`). This example uses the existing Codex sign-in and supplies the prompt on stdin.
 
@@ -278,6 +295,30 @@ catalyst --org 60047414473 deploy
 Deployment builds the React client and deploys `cent_trace_function`. The app uses project-relative `/server/cent_trace_function/...` URLs and `/__catalyst/sdk/init.js`.
 
 ## Latest deployment
+
+On 2026-12-15, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-search-caret-1`. The Restriction search field preserves the cursor as the list refreshes, which fixes reversed typing. Chrome verified typing, editing within the query, clearing the search, and preserving bulk selections. Tracker JavaScript syntax checks, the production build, and live asset comparison passed.
+
+On 2026-12-15, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-toolbar-alignment-1`. The Restriction toolbar centers Select page with the provider picker and Analyse selected button, and aligns the bug count with the search field on wider screens. Chrome layout checks from 320px to 1440px, tracker JavaScript syntax checks, the production build, and live asset comparison passed.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-popup-debugging-1`. The Restriction analysis popup offers **Start debugging** and shares the row action's timer and duplicate Failure ID flow. The mocked start and cancellation checks, production build, and live asset comparison passed.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-filed-bug-groups-1`. Previously filed Release Build bugs appear in **Active bugs** and **Other bugs** groups. Each row shows its linked title, status badge, and filing date. Chrome desktop and mobile layout checks, the production build, and live asset comparison passed.
+
+On 2026-12-14, deployed the web client and `cent_trace_function` to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-failure-note-1`. The Restriction popup shows the case result, failure position, and start time per report. Original failure shows a short issue note and the exact CRM Failure ID and Unique ID. All 92 backend tests, the production build, and live client asset comparison passed. The deployed analysis route returned HTTP 401 without a session.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-analysis-tabs-1`. Restriction synchronizes queued and running states and completed reports across tabs for the signed-in account. It prevents duplicate runs and releases reservations when their originating tab closes. The release also includes the compact provider picker. Chrome cross-tab and picker checks, the production build, and live asset comparison passed.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-local-rerun-1`. **Re-analyse** starts a fresh Local AI run for the selected bug and preserves the previous report until the new run succeeds. The production build, mocked rerun and bulk-analysis checks, and live asset comparison passed.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker version `restriction-bulk-analysis-2`. Restriction supports bulk selection across pages and search filters, per-bug progress and reports, and a compact layout for narrow screens. The client build, mocked bulk analysis, Chrome layout checks at five viewport widths, and live asset comparison passed.
+
+On 2026-12-14, verified live renewal of the CRM `Bugs.edit` channel in Development through the signed-in centTrace subscription endpoint. The endpoint returned HTTP 200 with `subscribed: true`. Zoho CRM accepted the renewal with `SUCCESS` for the requested expiry of 2026-12-21 21:09:47 IST.
+
+On 2026-12-14, deployed the web client and `cent_trace_function` to Development project `centtrace` (`20463000006264093`). The `restriction-analysed-1` client labels rows with saved results **Analysed** and checks for prior Release Build Bugs when a failure reproduces. All 90 backend tests and the client build passed. The deployed tracker assets matched the workspace, and the filings endpoint returned HTTP 401 without a Catalyst session. The signed-in CRM lookup still needs live verification.
+
+On 2026-12-14, deployed the web client to Development project `centtrace` (`20463000006264093`) with tracker iframe version `restriction-analysis-retention-2`. Restriction keeps completed reports in the signed-in tab until bug closure is detected and provides **Re-analyse** to refresh a saved report. Tracker syntax checks, the production build, mocked local AI and Aalam lifecycle tests, and live asset verification passed.
+
+On 2026-12-13, redeployed the client with tracker iframe version `restriction-analysis-evidence-1`. Local Restriction results now show a highlighted verdict and recommendation, separate Default/RB/DB evidence, report freshness, source links, and gaps. Chrome verified the structured layout, missing evidence, safe links, plain-text fallback, and existing chat and connection flows. The production build and deployed asset checks passed.
 
 On 2026-12-13, redeployed the web client with tracker iframe version `ai-chat-composer-1`. The chat input and **Send** are disabled during analysis, with **Stop** available. Enter submits and Shift+Enter inserts a newline. Chrome verified keyboard submission, duplicate prevention, and composer recovery after the reply. The production build and deployed assets were verified.
 
